@@ -1,0 +1,192 @@
+---
+title: "Predicting Red Vinho Verde Wine Quality"
+subtitle: "DATA2002 | Individual Project 2 | Multiple Linear Regression"
+author: "Yue Yu"
+format:
+  html:
+    embed-resources: true
+    code-fold: true
+    code-summary: "Show R analysis code"
+    toc: true
+    toc-depth: 2
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+  message: false
+  fig-width: 9
+  fig-height: 3.5
+---
+
+```{r}
+#| label: setup
+#| include: false
+# This is the course-listed UCI red-wine dataset, not an alternative dataset.
+# Place winequality-red.csv in the same folder as this .qmd.
+# If absent, the exact original CSV is available from the UCI public archive.
+source_file <- "winequality-red.csv"
+if (!file.exists(source_file)) {
+  source_file <- paste0(
+    "https://archive.ics.uci.edu/ml/machine-learning-databases/",
+    "wine-quality/winequality-red.csv"
+  )
+}
+wine <- read.csv(source_file, sep = ";", check.names = TRUE)
+stopifnot(nrow(wine) == 1599L, ncol(wine) == 12L,
+          !anyNA(wine), all(vapply(wine, is.numeric, logical(1))))
+n <- nrow(wine)
+identical_profiles <- sum(duplicated(wine))
+
+# Fixed, reproducible 10-fold partition, independent of R's random-number version.
+# Each of 1,599 rows enters the test fold exactly once.
+keys <- (seq_len(n) * 7919L) %% 65521L
+fold <- integer(n)
+fold[order(keys)] <- rep(seq_len(10), length.out = n)
+
+# Three prespecified nested ordinary least-squares models.
+models <- list(
+  `Core (3)` = quality ~ alcohol + volatile.acidity + sulphates,
+  `Focused (5)` = quality ~ alcohol + volatile.acidity + sulphates +
+    chlorides + total.sulfur.dioxide,
+  `Full (11)` = quality ~ .
+)
+
+out_of_fold <- function(formula, dat, fold_id) {
+  predicted <- numeric(nrow(dat))
+  for (k in seq_len(10)) {
+    training <- fold_id != k
+    fit <- lm(formula, data = dat[training, , drop = FALSE])
+    predicted[!training] <- predict(fit, dat[!training, , drop = FALSE])
+  }
+  predicted
+}
+cv_predictions <- lapply(models, out_of_fold, dat = wine, fold_id = fold)
+benchmark <- numeric(n)
+for (k in seq_len(10)) {
+  benchmark[fold == k] <- mean(wine$quality[fold != k])
+}
+cv_predictions$`Mean only` <- benchmark
+rmse <- function(x) sqrt(mean((wine$quality - x)^2))
+mae <- function(x) mean(abs(wine$quality - x))
+cv_results <- data.frame(
+  Model = names(cv_predictions),
+  RMSE = vapply(cv_predictions, rmse, numeric(1)),
+  MAE = vapply(cv_predictions, mae, numeric(1)),
+  row.names = NULL
+)
+# Select among linear regressions ONLY; do not select the benchmark.
+best_name <- names(models)[which.min(cv_results$RMSE[seq_along(models)])]
+final_model <- lm(models[[best_name]], data = wine)
+fit_summary <- summary(final_model)
+best_rmse <- cv_results$RMSE[cv_results$Model == best_name]
+base_rmse <- cv_results$RMSE[cv_results$Model == "Mean only"]
+focused_rmse <- cv_results$RMSE[cv_results$Model == "Focused (5)"]
+
+# VIFs from the correlations of non-intercept regressors.
+X <- model.matrix(final_model)[, -1, drop = FALSE]
+vifs <- diag(solve(cor(X)))
+max_vif <- max(vifs)
+influential <- sum(cooks.distance(final_model) > 4 / n)
+
+# A coefficient table suitable for a short report (all other coefficients
+# remain accessible via summary(final_model) in the foldable source code).
+reported <- intersect(c("alcohol", "volatile.acidity", "sulphates",
+                        "chlorides", "total.sulfur.dioxide"),
+                      names(coef(final_model)))
+reported_coefs <- coef(final_model)[reported]
+```
+
+## Abstract
+
+For the **Comissão de Viticultura da Região dos Vinhos Verdes (CVRVV)**, a real Portuguese wine certification body treated as a *prospective* client, this report examines whether laboratory measurements predict sensory ratings of red Vinho Verde. Three multiple linear regression models were compared using reproducible **10-fold cross-validation**. The best, **`r best_name`**, achieved RMSE **`r sprintf("%.3f", best_rmse)`** quality points against **`r sprintf("%.3f", base_rmse)`** for a mean-only baseline. The model may support tasting priorities but cannot replace sensory assessment.
+
+## Introduction
+
+Wine certification uses chemical and expert sensory testing [1, 3]. For CVRVV, a preliminary prediction tool could help prioritise wines for expert review, provided its uncertainty is understood. We ask: **Which laboratory measurements show useful conditional associations with red-wine quality, and how accurately can multiple linear regression predict scores for held-out observations?** The proposed application is exploratory, not an existing CVRVV commission or a causal claim.
+
+## Dataset
+
+The UCI data originated in Cortez *et al.*'s study of Vinho Verde wines from northern Portugal. The outcome is a **0–10 sensory score**, obtained from at least three expert ratings [1, 2]. Our **red-only** subset contains **`r n` records** and 11 numeric laboratory variables: fixed and volatile acidity, citric acid, residual sugar, chlorides, free and total sulphur dioxide, density, pH, sulphates and alcohol. There are **`r sum(is.na(wine))` missing values**. All rows were retained, including **`r identical_profiles` repeated measurement/score profiles**: these cannot safely be assumed to represent duplicate physical bottles. Choosing only red wine avoids pooling groups with possibly different chemistry–quality relationships. No discretionary outlier deletion was performed.
+
+```{r}
+#| label: fig-eda
+#| fig-cap: "Red-wine sensory-score frequencies (left) and the unadjusted alcohol–quality relationship (right). The fitted line is descriptive, not the final multivariable fit."
+par(mfrow = c(1, 2), mar = c(4.2, 4.2, 2.6, 1))
+barplot(table(wine$quality), xlab = "Expert quality score",
+        ylab = "Number of samples", main = "Observed ratings")
+plot(wine$alcohol, wine$quality, pch = 16, cex = 0.4,
+     col = grDevices::adjustcolor("black", alpha.f = 0.2),
+     xlab = "Alcohol (% ABV)", ylab = "Expert quality score",
+     main = "Alcohol and quality")
+abline(lm(quality ~ alcohol, data = wine), lwd = 2)
+par(mfrow = c(1, 1))
+```
+
+@fig-eda shows that most ratings occupy a narrow range, limiting predictions at the extremes.
+
+## Analysis
+
+### Model selection
+
+All candidates are **ordinary least-squares multiple linear regressions**. The prespecified **Core** model includes alcohol, volatile acidity and sulphates as interpretable fermentation/acidity markers. **Focused** additionally includes chlorides and total sulphur dioxide to represent salinity/preservation. **Full** includes the entire 11-variable panel to test whether the extra measurements improve prediction. This nested comparison balances domain interpretability against possible omitted-variable information [1, 4]. Candidates were defined before comparing held-out errors; the lowest cross-validated RMSE determines the final model.
+
+### Model evaluation
+
+A fixed permutation allocated observations into ten approximately equal folds. Each model was trained on nine folds and predicted the remaining fold, repeating until every observation had an out-of-fold prediction. The mean-only benchmark used the **training-fold average**, preventing leakage. RMSE and MAE are measured in rating points. Since the same folds were also used for selection, the winning error can be slightly optimistic; validation on independent vintages is still needed.
+
+```{r}
+#| label: tbl-cv
+knitr::kable(transform(cv_results, RMSE = round(RMSE, 3), MAE = round(MAE, 3)),
+             caption = "Prediction errors from the same 10-fold cross-validation partition; smaller is better.")
+```
+
+```{r}
+#| label: fig-cv
+#| fig-cap: "Ten-fold cross-validated RMSE for three multiple linear regressions and the training-mean benchmark. Lower values indicate better predictions."
+par(mar = c(4.5, 9, 2, 1.5))
+barplot(rev(cv_results$RMSE), names.arg = rev(cv_results$Model),
+        horiz = TRUE, las = 1, xlim = c(0, max(cv_results$RMSE) * 1.12),
+        xlab = "RMSE (quality-score points)")
+```
+
+As @tbl-cv and @fig-cv show, **`r best_name`** has the smallest RMSE, although the gain over Focused is only **`r sprintf("%.3f", focused_rmse - best_rmse)` points**. Its extra complexity is therefore not evidence of a major practical improvement. Refit on all data, its relevant conditional coefficients are:
+
+```{r}
+#| label: tbl-coefs
+knitr::kable(data.frame(Predictor = names(reported_coefs),
+                        Coefficient = round(unname(reported_coefs), 3)),
+             caption = "Selected regression coefficients (quality-score change per one-unit increase, all other included predictors held constant).")
+```
+
+### Assumptions
+
+Residual-versus-fitted patterns in @fig-diag help assess linear conditional means and constant error variance, while its Q–Q plot probes approximate residual normality for inference. Dispersion and tail departures caution against precise intervals. The maximum VIF is **`r sprintf("%.2f", max_vif)`**, suggesting noticeable multicollinearity, so individual coefficients may be unstable. **`r influential`** observations exceed the screening threshold Cook's D > 4/*n*; these are diagnostic flags, not automatic grounds for deletion. Independence is uncertain without producer/batch identifiers [2]. Bounded, ordinal sensory scores are only approximately continuous, so a linear fit may miss nonlinear patterns and rare ratings. We therefore retain the required linear approach but limit its interpretation to exploratory prediction.
+
+```{r}
+#| label: fig-diag
+#| fig-cap: "Residual-versus-fitted plot (left) and normal Q–Q plot (right) for the final multiple linear regression."
+par(mfrow = c(1, 2), mar = c(4.2, 4.2, 2.6, 1))
+plot(final_model, which = 1, pch = 16, cex = 0.42)
+plot(final_model, which = 2, pch = 16, cex = 0.42)
+par(mfrow = c(1, 1))
+```
+
+## Findings
+
+In the final model, a **one-percentage-point increase in alcohol** corresponds to **`r sprintf("%+.3f", coef(final_model)["alcohol"])`** predicted rating points, adjusting for other included variables. A more realistic **0.1 g/L increase in volatile acidity** corresponds to approximately **`r sprintf("%+.3f", 0.1 * coef(final_model)["volatile.acidity"])`** points [2]. These are associations, not evidence that modifying a chemical measurement will cause a better rating. The adjusted in-sample R² is **`r sprintf("%.3f", fit_summary$adj.r.squared)`**. While prediction beats the baseline, typical errors remain substantial relative to the observed score range.
+
+## Conclusion
+
+For CVRVV, physicochemical characteristics contain useful but limited information about expert red-wine ratings. Multiple linear regression could help **prioritise tasting**, not automate certification. Future work should test new vintages and producers, examine error among unusually high- or low-scoring wines, and assess sensitivity to influential observations before operational use.
+
+## Acknowledgements and references
+
+**AI-use statement:** OpenAI ChatGPT assisted with planning, drafting R code and prose, and independently checking statistical calculations. The submitting student must verify the rendered output, interpretation and compliance before submission. Any additional help from tutors or other people should be disclosed by the student if applicable.
+
+[1] Cortez, P., Cerdeira, A., Almeida, F., Matos, T., & Reis, J. (2009). Modeling wine preferences by data mining from physicochemical properties. *Decision Support Systems, 47*(4), 547–553. https://doi.org/10.1016/j.dss.2009.05.016
+
+[2] Cortez, P., Cerdeira, A., Almeida, F., Matos, T., & Reis, J. (2009). *Wine Quality* [Dataset]. UCI Machine Learning Repository. https://doi.org/10.24432/C56S3T
+
+[3] Comissão de Viticultura da Região dos Vinhos Verdes. (n.d.). *The Viticulture Commission of the Vinhos Verdes Region*. https://portal.cvrvv.pt/en/the-institution/the-viticulture-commission-of-the-vinhos-verdes-region/
+
+[4] James, G., Witten, D., Hastie, T., & Tibshirani, R. (2021). *An Introduction to Statistical Learning: With Applications in R* (2nd ed.). Springer. https://doi.org/10.1007/978-1-0716-1418-1
